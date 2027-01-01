@@ -303,88 +303,150 @@ function stopListening() {
 
 /* ---------- Speaking practice ---------- */
 const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec = null, session = null, tick = null;
+const isAppleMobile = /iphone|ipad|ipod/i.test(navigator.userAgent)
+  || (/macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const SPEECH_LANGS = ['ur-PK', 'ur-IN', 'ur'];
+let rec = null, session = null, tick = null, restartTimer = null;
 
 const norm = w => clean(w).replace(/[آأإ]/g, 'ا').replace(/[يى]/g, 'ی').replace(/ك/g, 'ک').replace(/[هۃة]/g, 'ہ').replace(/ۂ/g, 'ہ').replace(/ں/g, 'ن');
 function similar(a, b) {
   if (a === b) return true;
-  if (Math.min(a.length, b.length) < 4 || Math.abs(a.length - b.length) > 1) return false;
+  const maxDiff = Math.min(a.length, b.length) >= 6 ? 2 : 1;
+  if (Math.min(a.length, b.length) < 3 || Math.abs(a.length - b.length) > maxDiff) return false;
   let i = 0, j = 0, diff = 0;
   while (i < a.length && j < b.length) {
     if (a[i] === b[j]) { i++; j++; continue; }
-    if (++diff > 1) return false;
+    if (++diff > maxDiff) return false;
     if (a.length >= b.length) i++;
     if (b.length >= a.length) j++;
   }
-  return diff + (a.length - i) + (b.length - j) <= 1;
+  return diff + (a.length - i) + (b.length - j) <= maxDiff;
 }
 // follow the reader through the text; tolerate skipped or misheard words
 export function follow(target, spoken, from) {
   let at = from; const hits = [];
   for (const s of spoken) {
-    for (let i = at; i < Math.min(at + 6, target.length); i++) {
+    for (let i = at; i < Math.min(at + 15, target.length); i++) {
       if (similar(target[i], s)) { hits.push(i); at = i + 1; break; }
     }
   }
   return { hits, at };
 }
 
+function setHeard(text, rtl = false) {
+  $('heard').dir = rtl ? 'rtl' : 'ltr';
+  $('heard').textContent = text;
+}
+
 function resetSpeech() {
   words.forEach(s => s.classList.remove('read', 'now'));
   $('wpm').textContent = '0'; $('time').textContent = '0:00'; $('done').textContent = '0%'; $('pauses').textContent = '0';
-  $('heard').textContent = '';
+  setHeard('', true);
 }
 
 function update() {
+  if (!session) return;
   const secs = (Date.now() - session.start) / 1000;
   $('time').textContent = `${Math.floor(secs / 60)}:${String(Math.floor(secs % 60)).padStart(2, '0')}`;
   if (session.mic) {
     if (session.last && !session.gap && Date.now() - session.last > 3000) { session.gap = true; session.pauses++; }
-    const span = session.last ? (session.last - session.start) / 1000 : 0;
-    $('wpm').textContent = span > 3 ? Math.round(session.read.size / span * 60) : 0;
-    $('done').textContent = Math.round(session.read.size / words.length * 100) + '%';
+    const spoken = Math.max(session.read.size, session.finalWords + session.interimWords);
+    const span = session.last ? (Date.now() - session.start) / 1000 : 0;
+    $('wpm').textContent = span > 2 && spoken ? Math.round(spoken / span * 60) : 0;
+    $('done').textContent = words.length ? Math.round(session.read.size / words.length * 100) + '%' : '0%';
     $('pauses').textContent = session.pauses;
   }
 }
 
 function startSession(mic) {
   stopAll(); resetSpeech();
-  if (mic && !Recognition) { $('heard').textContent = 'This browser cannot recognise speech. Use Chrome, Edge or Safari, or “Timer only”.'; return; }
-  session = { mic, start: Date.now(), last: 0, gap: false, pauses: 0, at: 0, read: new Set() };
+  if (mic && !Recognition) {
+    setHeard('This browser cannot recognise speech. Open in Chrome, Edge or Safari, or use “Timer only”.');
+    return;
+  }
+  session = { mic, start: Date.now(), last: 0, gap: false, pauses: 0, at: 0, read: new Set(), finalWords: 0, interimWords: 0 };
   tick = setInterval(update, 500);
   $(mic ? 'mic' : 'timerBtn').textContent = mic ? '■ Finish' : '■ I finished';
-  if (!mic) return;
+  if (!mic) { setHeard('Timer running — read aloud, then tap “■ I finished”.'); return; }
+
   const s = session, target = words.map(w => norm(w.textContent));
-  rec = new Recognition();
-  Object.assign(rec, { lang: 'ur-PK', continuous: true, interimResults: true });
-  let done = 0;
-  rec.onstart = () => { done = 0; };
-  rec.onresult = e => {
-    s.last = Date.now(); s.gap = false;
-    let interim = '';
-    for (let i = e.resultIndex; i < e.results.length; i++) {
-      const text = e.results[i][0].transcript;
-      if (e.results[i].isFinal && i >= done) {
-        const r = follow(target, text.split(/\s+/).map(norm).filter(Boolean), s.at);
-        s.at = r.at; done = i + 1;
-        r.hits.forEach(h => { s.read.add(h); words[h].classList.add('read'); });
-      } else interim += text + ' ';
+  let langIdx = 0;
+  setHeard('Starting microphone…');
+
+  function launchRec() {
+    if (session !== s || !s.mic) return;
+    let done = 0;
+    rec = new Recognition();
+    rec.lang = SPEECH_LANGS[langIdx];
+    rec.continuous = !isAppleMobile;
+    rec.interimResults = true;
+
+    rec.onstart = () => {
+      done = 0;
+      if (!s.last) setHeard('Listening… start reading aloud.');
+    };
+    rec.onresult = e => {
+      if (session !== s) return;
+      s.last = Date.now(); s.gap = false;
+      let interim = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const text = e.results[i][0].transcript.trim();
+        if (e.results[i].isFinal && i >= done) {
+          done = i + 1;
+          const toks = text.split(/\s+/).map(norm).filter(Boolean);
+          s.finalWords += toks.length;
+          const r = follow(target, toks, s.at);
+          s.at = r.at;
+          r.hits.forEach(h => { s.read.add(h); words[h].classList.add('read'); });
+        } else {
+          interim += text + ' ';
+        }
+      }
+      const interimToks = interim.split(/\s+/).map(norm).filter(Boolean);
+      s.interimWords = interimToks.length;
+      if (words.length) {
+        const live = follow(target, interimToks, s.at);
+        words.forEach(w => w.classList.remove('now'));
+        const pos = words[Math.min(live.at, words.length - 1)];
+        pos.classList.add('now'); pos.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+      const latest = (interim || e.results[e.results.length - 1][0].transcript).trim();
+      setHeard(latest.split(/\s+/).slice(-8).join(' '), true);
+      update();
+    };
+    rec.onerror = e => {
+      if (session !== s) return;
+      if (e.error === 'no-speech' || e.error === 'aborted') return;
+      if (e.error === 'language-not-supported' && langIdx + 1 < SPEECH_LANGS.length) {
+        langIdx++;
+        return;
+      }
+      const why = {
+        'not-allowed': 'Microphone permission was refused.',
+        'service-not-allowed': 'Speech recognition is blocked here. On iPad/iPhone, enable Keyboard Dictation in Settings and try opening the link in Safari directly (not the Home Screen icon).',
+        'audio-capture': 'No microphone was detected on this device.',
+        'language-not-supported': 'This browser has no Urdu speech recognition. Try Chrome or Edge, or use “Timer only”.',
+        network: 'Speech recognition needs an internet connection.',
+      };
+      setHeard(why[e.error] || 'Recognition error: ' + e.error);
+      endSession(false);
+    };
+    rec.onend = () => {
+      if (session === s && s.mic) {
+        clearTimeout(restartTimer);
+        restartTimer = setTimeout(launchRec, 250);
+      }
+    };
+
+    try {
+      rec.start();
+    } catch (err) {
+      setHeard('Could not start microphone: ' + (err.message || err.name));
+      endSession(false);
     }
-    const live = follow(target, interim.split(/\s+/).map(norm).filter(Boolean), s.at);
-    words.forEach(w => w.classList.remove('now'));
-    const pos = words[Math.min(live.at, words.length - 1)];
-    pos.classList.add('now'); pos.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    $('heard').textContent = (interim || e.results[e.results.length - 1][0].transcript).split(' ').slice(-8).join(' ');
-    update();
-  };
-  rec.onerror = e => {
-    if (e.error === 'no-speech' || e.error === 'aborted') return;
-    const why = { 'not-allowed': 'Microphone permission was refused.', 'language-not-supported': 'This browser has no Urdu speech recognition.', network: 'Speech recognition needs an internet connection.' };
-    $('heard').textContent = why[e.error] || 'Recognition error: ' + e.error;
-    endSession(false);
-  };
-  rec.onend = () => { if (session === s && s.mic) { try { rec.start(); } catch { /* already running */ } } };
-  rec.start();
+  }
+
+  launchRec();
 }
 
 function endSession(keep = true) {
@@ -393,23 +455,30 @@ function endSession(keep = true) {
   update();
   session = null;
   clearInterval(tick);
-  rec?.abort(); rec = null;
+  clearTimeout(restartTimer);
+  if (rec) {
+    rec.onend = rec.onerror = rec.onresult = rec.onstart = null;
+    try { rec.abort(); } catch { /* ignore */ }
+    rec = null;
+  }
   $('mic').textContent = '🎤 Start speaking'; $('timerBtn').textContent = '⏱ Timer only';
   words.forEach(w => w.classList.remove('now'));
-  const secs = ((s.mic ? s.last || Date.now() : Date.now()) - s.start) / 1000;
-  const count = s.mic ? s.read.size : words.length;
-  if (!keep || secs < 10 || !count) return;
+  if (!keep) return;
+  const secs = (Date.now() - s.start) / 1000;
+  const count = s.mic ? Math.max(s.read.size, s.finalWords + s.interimWords) : words.length;
+  if (secs < 5 || !count) {
+    setHeard(s.mic ? 'No speech captured yet — speak for at least 5 seconds.' : 'Read for at least 5 seconds to calculate WPM.');
+    return;
+  }
   const wpm = Math.round(count / secs * 60);
-  const coverage = s.mic ? Math.round(count / words.length * 100) : null;
-  // accuracy over the part actually attempted
-  const match = s.mic ? Math.round(count / Math.max(s.at, 1) * 100) : null;
+  const coverage = s.mic && words.length ? Math.round(s.read.size / words.length * 100) : null;
+  const match = s.mic ? Math.round(s.read.size / Math.max(s.at, 1) * 100) : null;
   $('wpm').textContent = wpm;
   const goal = wpm >= settings.goal ? 'Goal reached! 🎉' : `Goal: ${settings.goal} WPM.`;
-  $('heard').textContent = `${wpm} WPM${s.mic ? ` · ${match}% of words recognised` : ''}. ${goal}`;
-  $('heard').dir = 'ltr';
+  setHeard(`${wpm} WPM${s.mic && s.read.size ? ` · ${match}% text match` : ''}. ${goal}`);
   store.set('sessions', [...store.get('sessions', []), { day: today(), title: article.title, wpm, match, coverage, secs: Math.round(secs) }].slice(-200));
 }
-function stopAll() { stopListening(); endSession(); $('heard').dir = 'rtl'; }
+function stopAll() { stopListening(); endSession(false); setHeard('', true); }
 
 /* ---------- Menu pages ---------- */
 function page(name) {
